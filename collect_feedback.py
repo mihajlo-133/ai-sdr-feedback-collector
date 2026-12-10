@@ -11,10 +11,11 @@ A note under MIN_WORDS words is stored with counts_as_feedback = false.
 
 Usage (secrets as arguments: a cloud routine's shell can mangle environment variables):
     python3 collect_feedback.py --channels C0123,C0456 --slack-token 'xoxb-...' \
-        --supabase-url 'https://<ref>.supabase.co' --supabase-key '<anon key>' [--days 7] [--dry-run]
+        --supabase-url 'https://<ref>.supabase.co' --supabase-key '<anon key>' [--days 14] [--dry-run]
 Locally, a missing argument falls back to the environment, then to the local secrets files.
 """
 import argparse
+import html
 import json
 import os
 import re
@@ -29,6 +30,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 SCOUT_BOT_ID = "B0AHKKXQ05Q"
+SCOUT_IDS = {"B0AHKKXQ05Q", "U0AHP8A45T6"}   # reply_users lists Scout by its bot id (seen 2026-12-10); user id too, to be safe
+NOTE_SUBTYPES = ("thread_broadcast", "file_share")   # a person's note can carry one of these
 CARD_EVENTS = ("ai_sdr_card", "ai_sdr_reply")
 MIN_WORDS = 5
 SLACK_PAUSE_S = 1.2          # stays under Slack tier-3 limits (50 calls a minute)
@@ -57,8 +60,8 @@ def setting(name: str, given: str = "") -> str:
 
 def word_count(text: str) -> int:
     """Words a person wrote: mentions, links, emoji codes and punctuation do not count."""
-    cleaned = re.sub(r"<[@#!][^>]*>|<https?://[^>]*>|:[a-z0-9_+-]+:", " ", text or "")
-    return len(re.findall(r"[A-Za-z0-9À-ɏ']+", cleaned))
+    cleaned = re.sub(r"<[@#!][^>]*>|<https?://[^>]*>|:[a-z0-9_+-]+:", " ", html.unescape(text or ""))
+    return len(re.findall(r"[^\W_]+(?:'[^\W_]+)?", cleaned))   # any alphabet: Serbian Cyrillic counts too
 
 
 def card_metadata(card: dict, thread: list) -> dict:
@@ -71,8 +74,15 @@ def card_metadata(card: dict, thread: list) -> dict:
 
 
 def is_person_note(message: dict, card_ts: str) -> bool:
-    return (message.get("ts") != card_ts and not message.get("bot_id") and not message.get("subtype")
+    return (message.get("ts") != card_ts and not message.get("bot_id")
+            and message.get("subtype") in (None, *NOTE_SUBTYPES)
             and bool((message.get("text") or "").strip()) and bool(message.get("user")))
+
+
+def has_person_reply(card: dict) -> bool:
+    """Skip threads where only Scout replied (its own AI reply + review prompt): saves one Slack call per card."""
+    repliers = set(card.get("reply_users") or [])
+    return bool(card.get("reply_count")) and (not repliers or bool(repliers - SCOUT_IDS))
 
 
 def note_rows(channel: str, card: dict, thread: list, run: dict, names: dict) -> list:
@@ -195,10 +205,14 @@ def collect(slack: SlackReader, db: Database, channels: list, days: float, dry_r
         try:
             history = read_history(slack, channel, oldest)
             known = db.known_notes(channel)
-            rows = []
-            for card in history:
-                if card.get("bot_id") != SCOUT_BOT_ID or not card.get("reply_count"):
-                    continue
+        except RuntimeError as error:
+            errors.append(f"{channel}: {error}")
+            continue
+        rows = []
+        for card in history:
+            if card.get("bot_id") != SCOUT_BOT_ID or not has_person_reply(card):
+                continue
+            try:   # one bad thread must not lose the notes of the other cards
                 thread = slack.paged("conversations.replies", "messages", channel=channel, ts=card["ts"],
                                      include_all_metadata="true", limit=200)
                 meta = card_metadata(card, thread)
@@ -210,12 +224,15 @@ def collect(slack: SlackReader, db: Database, channels: list, days: float, dry_r
                         names[message["user"]] = (slack.get("users.info", user=message["user"])["user"]
                                                   .get("real_name") or message["user"])
                 rows += note_rows(channel, card, thread, db.run_reason(meta.get("run_id", "")), names)
-            counts["found"] += len(rows)
-            counts["new"] += sum(row["note_ts"] not in known for row in rows)
-            if not dry_run:
+            except RuntimeError as error:
+                errors.append(f"{channel} card {card['ts']}: {error}")
+        counts["found"] += len(rows)
+        counts["new"] += sum(row["note_ts"] not in known for row in rows)
+        if not dry_run:
+            try:
                 db.save_notes(rows)
-        except RuntimeError as error:
-            errors.append(f"{channel}: {error}")
+            except RuntimeError as error:
+                errors.append(f"{channel} save: {error}")
     summary = {"started_at": started.isoformat(), "channels": len(channels), "cards_seen": counts["cards"],
                "notes_found": counts["found"], "notes_new": counts["new"], "errors": "; ".join(errors)}
     if not dry_run:
@@ -232,10 +249,12 @@ def main() -> None:
     parser.add_argument("--slack-token", default="")
     parser.add_argument("--supabase-url", default="")
     parser.add_argument("--supabase-key", default="", help="the project's anon key is enough (sql/002)")
-    parser.add_argument("--days", type=float, default=7)
+    parser.add_argument("--days", type=float, default=14, help="cards posted in the last N days (notes are re-read, saved once)")
     parser.add_argument("--dry-run", action="store_true", help="read Slack, write nothing")
     args = parser.parse_args()
     channels = sorted({c.strip() for c in args.channels.split(",") if c.strip()})
+    if not channels:
+        sys.exit("no channels given: nothing to collect")
     summary = collect(SlackReader(setting("SLACK_BOT_TOKEN", args.slack_token)),
                       Database(setting("SUPABASE_URL", args.supabase_url), setting("SUPABASE_KEY", args.supabase_key)),
                       channels, args.days, args.dry_run)

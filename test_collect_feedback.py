@@ -50,3 +50,20 @@ def test_metadata_from_another_bot_is_ignored():
     card = {"ts": "300.1", "bot_id": cf.SCOUT_BOT_ID}
     other = {"ts": "300.2", "bot_id": "B_OTHER", "metadata": {"event_type": "ai_sdr_reply", "event_payload": {"run_id": "x"}}}
     assert cf.card_metadata(card, [card, other]) == {}
+
+
+def test_cyrillic_and_html_entities_count_correctly():
+    assert cf.word_count("Ово је одговор који бих променио") == 6
+    assert cf.word_count("tone &amp; facts") == 2
+
+
+def test_broadcast_reply_is_a_note_but_a_join_is_not():
+    assert cf.is_person_note({"ts": "1.2", "user": "U1", "subtype": "thread_broadcast", "text": "x"}, "1.1")
+    assert not cf.is_person_note({"ts": "1.2", "user": "U1", "subtype": "channel_join", "text": "x"}, "1.1")
+
+
+def test_threads_with_only_scout_replies_are_skipped():
+    assert not cf.has_person_reply({"reply_count": 2, "reply_users": ["B0AHKKXQ05Q"]})
+    assert cf.has_person_reply({"reply_count": 3, "reply_users": ["U0AJ7PLEN3S", "B0AHKKXQ05Q"]})
+    assert cf.has_person_reply({"reply_count": 1})          # no reply_users given: read the thread
+    assert not cf.has_person_reply({"reply_users": ["U1"]})  # no replies at all
