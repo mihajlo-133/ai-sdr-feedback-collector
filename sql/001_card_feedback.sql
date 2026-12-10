@@ -1,5 +1,5 @@
 -- AI SDR: review log for team feedback on Slack cards (Mihajlo, 2026-12-10).
--- Target: Supabase project prospeqt-ai-sdr-engine (uxlnumdatrhmhaejldli).
+-- Target: the AI SDR engine Supabase project.
 --
 -- One row per written note a person left in a card's Slack thread. Filled ONLY by the daily collector
 -- (slack-feedback/collect_feedback.py, run by a cloud routine). The collector never changes prompts, the

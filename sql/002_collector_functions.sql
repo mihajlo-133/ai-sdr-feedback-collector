@@ -1,5 +1,5 @@
 -- AI SDR review log: the only 4 things the daily feedback collector may do, as functions.
--- Target: Supabase project prospeqt-ai-sdr-engine (uxlnumdatrhmhaejldli).
+-- Target: the AI SDR engine Supabase project.
 --
 -- Why: the collector runs as a cloud routine whose prompt holds its key. With these functions it needs only the
 -- project's public (anon) key, not the service role key. The anon role cannot read or write any table directly
