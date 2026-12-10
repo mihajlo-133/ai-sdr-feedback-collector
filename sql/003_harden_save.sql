@@ -1,7 +1,8 @@
 -- Hardening after the critic review (2026-12-10). Safe to re-run.
 -- 1. A re-save never blanks stored engine data (outcome, human_kind, human_reason): coalesce keeps the old value.
 -- 2. A re-save can update a note's text only for the same author (an edited Slack message), never re-attribute it.
--- 3. Input checks: Slack ts format, channel id format, field lengths. Bad rows are refused, not stored.
+-- 3. Input checks: Slack ts format, channel id format, field lengths. A bad row is skipped (not stored);
+--    the good rows of the same batch are still saved. The return value is the number of rows saved.
 -- 4. Run rows: numbers must be sane and errors are capped.
 
 create or replace function public.card_feedback_save(p_rows jsonb)
@@ -10,14 +11,6 @@ declare saved integer;
 begin
     if jsonb_typeof(p_rows) <> 'array' or jsonb_array_length(p_rows) > 2000 then
         raise exception 'p_rows must be an array of at most 2000 rows';
-    end if;
-    if exists (
-        select 1 from jsonb_to_recordset(p_rows) as r(channel text, note_ts text, card_ts text, author_id text)
-         where coalesce(r.channel, '') !~ '^[CGD][A-Z0-9]{6,15}$'
-            or coalesce(r.note_ts, '') !~ '^[0-9]{9,11}\.[0-9]{6}$'
-            or coalesce(r.card_ts, '') !~ '^[0-9]{9,11}\.[0-9]{6}$'
-            or coalesce(r.author_id, '') !~ '^[UW][A-Z0-9]{6,15}$') then
-        raise exception 'p_rows has a row with a bad channel, ts or author id';
     end if;
     insert into public.card_feedback (channel, note_ts, card_ts, client, run_id, card_label, outcome, human_kind,
                                       human_reason, lead_email, author_id, author_name, note_text, words,
@@ -29,6 +22,10 @@ begin
       from jsonb_to_recordset(p_rows) as r(channel text, note_ts text, card_ts text, client text, run_id text,
            card_label text, outcome text, human_kind text, human_reason text, lead_email text, author_id text,
            author_name text, note_text text, words integer, counts_as_feedback boolean, note_posted_at timestamptz)
+     where coalesce(r.channel, '') ~ '^[CGD][A-Z0-9]{6,15}$'          -- a bad row is skipped, never the whole batch
+       and coalesce(r.note_ts, '') ~ '^[0-9]{9,11}\.[0-9]{6}$'
+       and coalesce(r.card_ts, '') ~ '^[0-9]{9,11}\.[0-9]{6}$'
+       and coalesce(r.author_id, '') ~ '^[UW][A-Z0-9]{6,15}$'
     on conflict (channel, note_ts) do update
        set note_text = excluded.note_text, words = excluded.words,
            counts_as_feedback = excluded.counts_as_feedback,
