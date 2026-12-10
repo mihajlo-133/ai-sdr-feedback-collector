@@ -116,6 +116,8 @@ class SlackReader:
                     time.sleep(int(error.headers.get("Retry-After", "10")))
                     continue
                 raise RuntimeError(f"{method} HTTP {error.code}") from error
+            except (urllib.error.URLError, OSError) as error:   # no network, proxy refused the host
+                raise RuntimeError(f"{method}: {error}") from error
             time.sleep(SLACK_PAUSE_S)
             if not body.get("ok"):
                 raise RuntimeError(f"{method}: {body.get('error')}")
@@ -149,6 +151,8 @@ class Database:
                 text = response.read().decode()
         except urllib.error.HTTPError as error:
             raise RuntimeError(f"{method} {path.split('?')[0]} -> {error.code}: {error.read().decode()[:300]}") from None
+        except (urllib.error.URLError, OSError) as error:
+            raise RuntimeError(f"{method} {path.split('?')[0]}: {error}") from None
         return json.loads(text) if text else None
 
     def rpc(self, function: str, **arguments):
@@ -215,7 +219,10 @@ def collect(slack: SlackReader, db: Database, channels: list, days: float, dry_r
     summary = {"started_at": started.isoformat(), "channels": len(channels), "cards_seen": counts["cards"],
                "notes_found": counts["found"], "notes_new": counts["new"], "errors": "; ".join(errors)}
     if not dry_run:
-        db.save_run(summary)
+        try:
+            db.save_run(summary)
+        except RuntimeError as error:   # the run row is the health signal: say loudly that it is missing
+            summary["errors"] = "; ".join(filter(None, [summary["errors"], f"run row not saved: {error}"]))
     return summary
 
 
