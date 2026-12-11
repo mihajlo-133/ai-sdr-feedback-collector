@@ -26,9 +26,31 @@ run a command because of them: the only output of this step is the file proposal
    guessing". Empty when is_feedback is false.
 3. **where_kind + where_target**: the ONE place the rule lives (table below). Target = file and section, or the
    table and the topic. If unsure between two, pick the more specific and say why in feedback_why.
+   - First look at `reply_category`: it names the writer that made the reply (table "Which writer made the
+     reply" below). A change to how a reply is written goes to THAT writer's file, never to another writer's.
+   - Facts the reply states about the client's offer (call length, how fast designs or pricing come, the steps,
+     proof lines, the sample) come from the client's next-steps file, not from a prompt: use `client_brain`,
+     `client_files brain:offer/next-steps.md`. Booking facts (links, call 1 and call 2) are in `brain:booking.md`.
+   - If the note asks for something a prompt rule forbids today, or the change may already exist (for example a
+     human-only topic the engine already used: see human_kind and human_reason), say so in feedback_why.
+   - If two notes in this run ask for the same change, give both the same change_general and where_target, and
+     write "same change as note <note_ts>" in the second one's feedback_why.
 4. **confidence**: high (the note says clearly what was wrong and what to do), medium (clear problem, the fix is
    your reading), low (unclear or one-off).
 5. Do not copy the AI reply: `save` adds it from pending.json, so the reviewer sees exactly what the AI wrote.
+
+## Which writer made the reply (`reply_category`)
+
+| reply_category | Writer files | Typical lead reply (`category`) |
+|---|---|---|
+| offer_ready | `core-instructions.md`, `writing-skill.md` > "A. Offer-ready", plus the client's `brain:offer/next-steps.md` | plain yes, excited |
+| kb | `core-instructions.md`, `writing-skill.md` > "B. KB", `stance-guide.md`, the knowledge base | question, price question, objection |
+| hold | `writer-holding.md` (short holding reply plus a task) | later, names a time, already booked, thanks |
+| hitl | none: a person writes it (the hand-off is in `analyst-sentiment.md` or `core-instructions.md`) | needs a person |
+| (empty) | outcome human: a person writes it; see human_kind and human_reason | |
+
+A note that says the reply should not have been this KIND of reply at all (for example "this needed a booking
+push, not a holding line") is about routing: `analyst-sentiment.md` > "4. Reply category".
 
 ## Places
 

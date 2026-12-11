@@ -91,6 +91,7 @@ def pending_item(key: dict, thread: list) -> dict:
         "channel": key["channel"], "note_ts": key["note_ts"], "client": key.get("client"),
         "card_label": key.get("card_label"), "outcome": key.get("outcome"), "human_kind": key.get("human_kind"),
         "human_reason": key.get("human_reason"),
+        "reply_category": key.get("reply_category") or "", "category": key.get("category") or "",
         "note": block_text(note),
         "card": block_text(card),
         "ai_reply": "\n---\n".join(block_text(m) for m in thread[1:] if is_ai_reply(m))[:TEXT_CAP],
@@ -179,6 +180,11 @@ def cmd_pending(args) -> dict:
     found = {"item": [], "missing": [], "warning": [], "error": []}
     threads = {}
     for key in keys:
+        try:   # which writer made the reply decides where a change goes (where_map.md)
+            reason = db.run_reason(key.get("run_id") or "")
+            key = {**key, "reply_category": reason.get("reply_category"), "category": reason.get("category")}
+        except RuntimeError as error:
+            found["warning"].append(f"{key['note_ts']}: run reason: {error}")
         kind, value = judge_key(slack, key, threads)
         found[kind].append(value if kind != "missing" else {"channel": key["channel"], "note_ts": key["note_ts"]})
     Path(args.out).write_text(json.dumps({"items": found["item"], "missing": found["missing"]}, ensure_ascii=False,

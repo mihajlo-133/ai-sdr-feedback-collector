@@ -3,7 +3,7 @@ import propose as pp
 
 BOT = pp.SCOUT_BOT_ID
 KEY = {"channel": "C0B352QMU4R", "note_ts": "100.5", "card_ts": "100.1", "card_label": "needs_you",
-       "human_kind": "no_kb_answer", "human_reason": "no price in kb"}
+       "human_kind": "no_kb_answer", "human_reason": "no price in kb", "reply_category": "hold", "category": "later"}
 CARD = {"ts": "100.1", "bot_id": BOT, "text": "fallback",
         "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "*Needs you* - Anna asked about price"}},
                    {"type": "context", "elements": [{"type": "mrkdwn", "text": "Lead: anna@x.co"}]}],
@@ -36,6 +36,7 @@ def test_pending_item_has_note_card_and_ai_reply():
     assert item["note"] == NOTE["text"] and "Anna asked about price" in item["card"]
     assert "price is 5k" in item["ai_reply"] and item["has_ai_sdr_metadata"]
     assert item["human_kind"] == "no_kb_answer"
+    assert item["reply_category"] == "hold" and item["category"] == "later"
 
 
 def test_deleted_note_gives_empty_item():
@@ -167,3 +168,20 @@ def test_save_fails_when_the_read_back_still_shows_the_note_open(tmp_path, monke
     summary, _ = run_save(tmp_path, monkeypatch, {"items": [item], "missing": []}, [good_row()],
                           open_after_save=[{"channel": "C0B352QMU4R", "note_ts": "100.5"}])
     assert "1 rows still have no proposal after save" in summary["errors"]
+
+
+def test_pending_adds_which_writer_made_the_reply(tmp_path, monkeypatch):
+    class Db:
+        def rpc(self, function, **_):
+            return [{k: v for k, v in KEY.items() if k not in ("reply_category", "category")} | {"run_id": "r1"}]
+
+        def run_reason(self, run_id):
+            return {"reply_category": "hold", "category": "later"} if run_id == "r1" else {}
+    monkeypatch.setattr(pp, "Database", lambda *_: Db())
+    monkeypatch.setattr(pp, "SlackReader", lambda *_: FakeSlack([CARD, AI, NOTE]))
+    monkeypatch.setattr(pp, "setting", lambda name, given="": "x")
+    out = tmp_path / "pending.json"
+    args = pp.argparse.Namespace(supabase_url="", supabase_key="", token="t" * 40, slack_token="", out=str(out), limit=30)
+    summary = pp.cmd_pending(args)
+    item = pp.json.loads(out.read_text())["items"][0]
+    assert summary["errors"] == "" and item["reply_category"] == "hold" and item["category"] == "later"
