@@ -25,12 +25,14 @@ python3 collect_feedback.py --channels C0123,C0456 --slack-token 'xoxb-...' \
 After collecting, the routine turns each new note into ONE change proposal a person can accept or reject:
 is it feedback on what the AI did (and why), the general change, where in the system it would go
 (`where_map.md`: file and section names only), and a confidence. Stored in `feedback_proposals` (`sql/004`)
-with status `proposed`. **Nothing is applied automatically.**
+with status `proposed`. **Nothing is applied automatically.** Both proposal functions need the routine's own token
+(`sql/005`, `--token`): the anon key alone cannot list or write proposals. A note deleted from Slack is closed as
+not feedback, so it never blocks the queue. The AI reply shown to the reviewer comes from Slack, not from the model.
 
 ```bash
-python3 propose.py pending --out pending.json ...   # notes without a proposal + their card and AI reply
+python3 propose.py pending --out pending.json --token ... ...   # notes without a proposal + their card and AI reply
 # the routine's model writes proposals.json, following where_map.md
-python3 propose.py save --file proposals.json --pending pending.json ...
+python3 propose.py save --file proposals.json --pending pending.json --token ... ...
 ```
 
 ## Schedule

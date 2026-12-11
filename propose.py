@@ -4,27 +4,45 @@ PROPOSE ONLY. Nothing here changes prompts, the knowledge base, settings, Clay o
 
   pending  Lists notes in the review log (card_feedback) that have no proposal yet, with what is needed to judge
            each one: the note, the card, the AI's reply in the thread and why the engine handed it over.
-           Reads Slack (read only) and writes a JSON file. The routine's model then reads that file and
-           where_map.md and writes proposals.json (format in where_map.md).
-  save     Checks proposals.json and stores each row through card_feedback_propose (sql/004): insert only,
-           status 'proposed', one proposal per note, never overwrites one.
+           Reads Slack (read only) and writes pending.json. The routine's model then reads it with where_map.md
+           and writes proposals.json. A note deleted from Slack cannot be judged: it goes under "missing".
+  save     Checks proposals.json and stores the rows through card_feedback_propose (sql/004 + 005): insert only,
+           status 'proposed', one proposal per note, never overwrites one. The AI reply shown to the reviewer is
+           copied from pending.json, never from the model. "missing" notes are closed as not feedback, so they
+           never block the queue. Fails when a pending note got no valid proposal.
 
-Usage (same secrets as collect_feedback.py):
-    python3 propose.py pending --out pending.json --slack-token ... --supabase-url ... --supabase-key ...
-    python3 propose.py save --file proposals.json --pending pending.json --supabase-url ... --supabase-key ...
+Usage (same secrets as collect_feedback.py, plus the routine's proposal token from sql/005):
+    python3 propose.py pending --out pending.json --slack-token ... --supabase-url ... --supabase-key ... --token ...
+    python3 propose.py save --file proposals.json --pending pending.json --supabase-url ... --supabase-key ... --token ...
 """
 import argparse
 import html
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
-from collect_feedback import SCOUT_BOT_ID, Database, SlackReader, card_metadata, setting
+from collect_feedback import REPO, SCOUT_BOT_ID, Database, SlackReader, card_metadata, setting
 
 WHERE_KINDS = ("prompt", "kb", "human_only_rule", "client_brain", "client_setting", "clay", "slack_card",
                "not_engine", "none")
 CONFIDENCE = ("high", "medium", "low")
+MODEL_FIELDS = ("channel", "note_ts", "is_feedback", "feedback_why", "change_general", "where_kind", "where_target",
+                "confidence")
+MISSING_WHY = "The note was deleted in Slack before it could be reviewed."
 TEXT_CAP = 3000
+
+
+def propose_token(given: str) -> str:
+    value = (given or os.environ.get("PROPOSE_TOKEN", "")).strip()
+    path = REPO / "secrets/prospeqt/ai-sdr-feedback-collector.md"
+    if not value and path.exists():
+        match = re.search(r"PROPOSE_TOKEN=(\S+)", path.read_text(encoding="utf-8"))
+        value = match.group(1) if match else ""
+    if not value:
+        sys.exit("PROPOSE_TOKEN is not set (--token, environment variable or the local secrets file)")
+    return value
 
 
 # ---------- pure logic (unit tested) ----------
@@ -42,9 +60,8 @@ def block_text(message: dict) -> str:
             elif node.get("type") == "link" and node.get("url"):
                 parts.append(node.get("text") or node["url"])
             for key in ("text", "fields", "elements", "blocks"):
-                child = node.get(key)
-                if isinstance(child, (list, dict)):
-                    walk(child)
+                if isinstance(node.get(key), (list, dict)):
+                    walk(node[key])
         elif isinstance(node, list):
             for item in node:
                 walk(item)
@@ -55,11 +72,11 @@ def block_text(message: dict) -> str:
 
 
 def is_ai_reply(message: dict) -> bool:
-    """The bot's thread message that shows the reply the AI sent (or drafted)."""
+    """The bot's thread message that shows the reply the AI sent, or its draft that was not sent."""
     meta = message.get("metadata") or {}
     text = (message.get("text") or "").lower()
     return message.get("bot_id") == SCOUT_BOT_ID and (meta.get("event_type") == "ai_sdr_reply" or "ai sent" in text
-                                                      or "ai reply" in text or "ai drafted" in text)
+                                                      or "ai draft" in text)
 
 
 def pending_item(key: dict, thread: list) -> dict:
@@ -68,24 +85,22 @@ def pending_item(key: dict, thread: list) -> dict:
     if not note:
         return {}
     card = thread[0] if thread else {}
-    bot_thread = [block_text(m) for m in thread[1:] if m.get("bot_id") == SCOUT_BOT_ID]
-    ai_replies = [block_text(m) for m in thread[1:] if is_ai_reply(m)]
-    others = [block_text(m) for m in thread[1:] if not m.get("bot_id") and m.get("ts") != key["note_ts"]]
     return {
         "channel": key["channel"], "note_ts": key["note_ts"], "client": key.get("client"),
         "card_label": key.get("card_label"), "outcome": key.get("outcome"), "human_kind": key.get("human_kind"),
         "human_reason": key.get("human_reason"),
         "note": block_text(note),
         "card": block_text(card),
-        "ai_reply": "\n---\n".join(ai_replies)[:TEXT_CAP],
-        "bot_thread_messages": bot_thread[:6],
-        "other_person_notes": others[:6],
+        "ai_reply": "\n---\n".join(block_text(m) for m in thread[1:] if is_ai_reply(m))[:TEXT_CAP],
+        "bot_thread_messages": [block_text(m) for m in thread[1:] if m.get("bot_id") == SCOUT_BOT_ID][:6],
+        "other_person_notes": [block_text(m) for m in thread[1:]
+                               if not m.get("bot_id") and m.get("ts") != key["note_ts"]][:6],
         "has_ai_sdr_metadata": bool(card_metadata(card, thread)),
     }
 
 
 def check_proposals(proposals, pending_keys: set) -> tuple:
-    """(good rows, problems). A row must answer a pending note and use the allowed values."""
+    """(good rows with only the model's fields, problems). A row must answer a pending note with allowed values."""
     if not isinstance(proposals, list):
         return [], ["proposals file must hold a JSON list"]
     good, problems, seen = [], [], set()
@@ -93,24 +108,31 @@ def check_proposals(proposals, pending_keys: set) -> tuple:
         if not isinstance(row, dict):
             problems.append(f"row {index}: not an object")
             continue
-        key = (row.get("channel"), row.get("note_ts"))
+        key = (str(row.get("channel")), str(row.get("note_ts")))
         issue = ("not a pending note" if key not in pending_keys else
                  "duplicate note" if key in seen else
                  "is_feedback must be true or false" if not isinstance(row.get("is_feedback"), bool) else
                  "feedback_why is empty" if not str(row.get("feedback_why") or "").strip() else
                  f"where_kind must be one of {WHERE_KINDS}" if row.get("where_kind") not in WHERE_KINDS else
                  f"confidence must be one of {CONFIDENCE}" if row.get("confidence") not in CONFIDENCE else
-                 "a feedback row needs change_general and where_target" if row["is_feedback"] and not (
-                     str(row.get("change_general") or "").strip() and str(row.get("where_target") or "").strip()) else
+                 "a feedback row needs change_general, where_target and a where_kind other than none"
+                 if row["is_feedback"] and not (str(row.get("change_general") or "").strip()
+                                                and str(row.get("where_target") or "").strip()
+                                                and row["where_kind"] != "none") else
                  "")
         if issue:
             problems.append(f"row {index} {key[1]}: {issue}")
             continue
         seen.add(key)
-        good.append({field: row.get(field) for field in ("channel", "note_ts", "is_feedback", "feedback_why",
-                                                         "change_general", "where_kind", "where_target",
-                                                         "confidence", "ai_reply")})
+        good.append({field: row.get(field) for field in MODEL_FIELDS})
     return good, problems
+
+
+def missing_rows(missing: list) -> list:
+    """A deleted note can never be judged: close it, so it does not sit at the head of the queue forever."""
+    return [{"channel": key["channel"], "note_ts": key["note_ts"], "is_feedback": False, "feedback_why": MISSING_WHY,
+             "change_general": "", "where_kind": "none", "where_target": "", "confidence": "high", "ai_reply": ""}
+            for key in missing]
 
 
 # ---------- commands ----------
@@ -118,44 +140,59 @@ def check_proposals(proposals, pending_keys: set) -> tuple:
 def cmd_pending(args) -> dict:
     db = Database(setting("SUPABASE_URL", args.supabase_url), setting("SUPABASE_KEY", args.supabase_key))
     slack = SlackReader(setting("SLACK_BOT_TOKEN", args.slack_token))
-    keys = db.rpc("card_feedback_unproposed", p_limit=args.limit) or []
-    items, errors, threads = [], [], {}
+    try:
+        keys = db.rpc("card_feedback_unproposed", p_token=propose_token(args.token), p_limit=args.limit) or []
+    except RuntimeError as error:
+        return {"pending": 0, "errors": f"unproposed: {error}"}
+    items, missing, warnings, threads = [], [], [], {}
     for key in keys:
         thread_id = (key["channel"], key["card_ts"])
         try:
             if thread_id not in threads:
                 threads[thread_id] = slack.paged("conversations.replies", "messages", channel=key["channel"],
                                                  ts=key["card_ts"], include_all_metadata="true", limit=200)
-            item = pending_item(key, threads[thread_id])
-            if item:
-                items.append(item)
-            else:
-                errors.append(f"{key['channel']} {key['note_ts']}: note not found in Slack")
-        except RuntimeError as error:
-            errors.append(f"{key['channel']} {key['note_ts']}: {error}")
-    Path(args.out).write_text(json.dumps(items, ensure_ascii=False, indent=1), encoding="utf-8")
-    return {"pending": len(items), "out": args.out, "errors": "; ".join(errors)}
+        except RuntimeError as error:   # stays in the queue, tried again next run
+            warnings.append(f"{key['channel']} {key['note_ts']}: {error}")
+            continue
+        item = pending_item(key, threads[thread_id])
+        if item:
+            items.append(item)
+        else:
+            missing.append({"channel": key["channel"], "note_ts": key["note_ts"]})
+    Path(args.out).write_text(json.dumps({"items": items, "missing": missing}, ensure_ascii=False, indent=1),
+                              encoding="utf-8")
+    return {"pending": len(items), "missing": len(missing), "out": args.out, "warnings": "; ".join(warnings),
+            "errors": ""}
 
 
 def cmd_save(args) -> dict:
     db = Database(setting("SUPABASE_URL", args.supabase_url), setting("SUPABASE_KEY", args.supabase_key))
-    pending = json.loads(Path(args.pending).read_text(encoding="utf-8"))
-    pending_keys = {(item["channel"], item["note_ts"]) for item in pending}
     try:
-        proposals = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        pending = json.loads(Path(args.pending).read_text(encoding="utf-8"))
+        items, missing = pending["items"], pending["missing"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {"saved": 0, "errors": f"cannot read {args.pending}: {error}"}
+    replies = {(item["channel"], item["note_ts"]): item.get("ai_reply") or "" for item in items}
+    try:
+        proposals = json.loads(Path(args.file).read_text(encoding="utf-8")) if items else []
     except (OSError, ValueError) as error:
         return {"saved": 0, "errors": f"cannot read {args.file}: {error}"}
-    good, problems = check_proposals(proposals, pending_keys)
-    missing = len(pending_keys - {(row["channel"], row["note_ts"]) for row in good})
-    saved = 0
-    if good:
+    good, problems = check_proposals(proposals, set(replies))
+    for row in good:
+        row["ai_reply"] = replies[(row["channel"], row["note_ts"])]
+    rows = good + missing_rows(missing)
+    saved, save_failed = 0, False
+    if rows:
         try:
-            saved = db.rpc("card_feedback_propose", p_rows=good) or 0
+            saved = db.rpc("card_feedback_propose", p_token=propose_token(args.token), p_rows=rows) or 0
         except RuntimeError as error:
             problems.append(f"save: {error}")
-    if saved != len(good):
-        problems.append(f"{len(good) - saved} rows not stored by the database (already proposed or unknown note)")
-    return {"pending": len(pending_keys), "proposals_ok": len(good), "saved": saved, "not_answered": missing,
+            save_failed = True
+    not_answered = len(set(replies) - {(row["channel"], row["note_ts"]) for row in good})
+    if not_answered:
+        problems.append(f"{not_answered} pending notes got no valid proposal")
+    return {"pending": len(items), "missing_closed": len(missing), "proposals_ok": len(good), "saved": saved,
+            "already_stored": 0 if save_failed else len(rows) - saved, "not_answered": not_answered,
             "errors": "; ".join(problems)}
 
 
@@ -166,6 +203,7 @@ def main() -> None:
         command = sub.add_parser(name)
         command.add_argument("--supabase-url", default="")
         command.add_argument("--supabase-key", default="")
+        command.add_argument("--token", default="", help="the routine's proposal token (sql/005)")
         if name == "pending":
             command.add_argument("--slack-token", default="")
             command.add_argument("--out", default="pending.json")

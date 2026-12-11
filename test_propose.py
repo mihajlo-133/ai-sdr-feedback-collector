@@ -56,7 +56,8 @@ def test_check_rejects_bad_values_and_duplicates():
     keys = {("C0B352QMU4R", "100.5")}
     for bad, expected in ((good_row(where_kind="engine"), "where_kind"), (good_row(confidence="sure"), "confidence"),
                           (good_row(is_feedback="yes"), "is_feedback"), (good_row(feedback_why=" "), "feedback_why"),
-                          (good_row(where_target=""), "change_general and where_target")):
+                          (good_row(where_target=""), "change_general, where_target"),
+                          (good_row(where_kind="none"), "other than none")):
         assert expected in pp.check_proposals([bad], keys)[1][0]
     good, problems = pp.check_proposals([good_row(), good_row()], keys)
     assert len(good) == 1 and "duplicate" in problems[0]
@@ -64,9 +65,29 @@ def test_check_rejects_bad_values_and_duplicates():
 
 def test_not_feedback_row_needs_no_change():
     row = good_row(is_feedback=False, change_general="", where_kind="none", where_target="")
-    assert pp.check_proposals([row], {("C0B352QMU4R", "100.5")}) == ([{k: row[k] for k in (
-        "channel", "note_ts", "is_feedback", "feedback_why", "change_general", "where_kind", "where_target",
-        "confidence", "ai_reply")}], [])
+    assert pp.check_proposals([row], {("C0B352QMU4R", "100.5")}) == ([{k: row[k] for k in pp.MODEL_FIELDS}], [])
+
+
+def test_model_cannot_set_the_ai_reply_the_reviewer_sees():
+    good, _ = pp.check_proposals([good_row(ai_reply="made up")], {("C0B352QMU4R", "100.5")})
+    assert "ai_reply" not in good[0]
+
+
+def test_unhashable_channel_is_a_problem_not_a_crash():
+    good, problems = pp.check_proposals([good_row(channel=["C1"])], {("C0B352QMU4R", "100.5")})
+    assert good == [] and "not a pending note" in problems[0]
+
+
+def test_deleted_note_is_closed_as_not_feedback():
+    rows = pp.missing_rows([{"channel": "C1", "note_ts": "1.2"}])
+    assert rows[0]["is_feedback"] is False and rows[0]["where_kind"] == "none" and rows[0]["feedback_why"]
+
+
+def test_unsent_draft_counts_as_the_ai_reply():
+    draft = {"ts": "1.3", "bot_id": BOT, "text": "🤖 *AI draft, NOT sent.* Check it and send it from the inbox."}
+    sent = {"ts": "1.4", "bot_id": BOT, "text": "🤖 *The AI sent this reply*"}
+    prompt = {"ts": "1.5", "bot_id": BOT, "text": "📝 Review this reply. Answer both"}
+    assert pp.is_ai_reply(draft) and pp.is_ai_reply(sent) and not pp.is_ai_reply(prompt)
 
 
 def test_check_rejects_a_non_list():
