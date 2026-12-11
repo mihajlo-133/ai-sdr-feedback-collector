@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from collect_feedback import REPO, SCOUT_BOT_ID, Database, SlackReader, card_metadata, setting
@@ -30,7 +31,8 @@ WHERE_KINDS = ("prompt", "kb", "human_only_rule", "client_brain", "client_settin
 CONFIDENCE = ("high", "medium", "low")
 MODEL_FIELDS = ("channel", "note_ts", "is_feedback", "feedback_why", "change_general", "where_kind", "where_target",
                 "confidence")
-MISSING_WHY = "The note was deleted in Slack before it could be reviewed."
+MISSING_WHY = "The note (or its card) was deleted in Slack before it could be reviewed."
+GONE_ERRORS = ("thread_not_found", "channel_not_found", "message_not_found")   # Slack: the thing is deleted for good
 TEXT_CAP = 3000
 
 
@@ -137,36 +139,57 @@ def missing_rows(missing: list) -> list:
 
 # ---------- commands ----------
 
+def read_thread(slack, key: dict) -> list:
+    return slack.paged("conversations.replies", "messages", channel=key["channel"], ts=key["card_ts"],
+                       include_all_metadata="true", limit=200)
+
+
+def judge_key(slack, key: dict, threads: dict, pause_s: float = 5) -> tuple:
+    """("item", item) | ("missing", None) | ("warning", text) | ("error", text) for one pending note.
+    A note is closed as missing only when Slack says the thread is gone, or two reads of a non-empty thread both
+    lack it (Slack once returned an empty list by mistake, 2026-12-10). Other read errors keep it queued."""
+    thread_id = (key["channel"], key["card_ts"])
+    try:
+        if thread_id not in threads:
+            threads[thread_id] = read_thread(slack, key)
+        item = pending_item(key, threads[thread_id])
+        if item:
+            return "item", item
+        time.sleep(pause_s)
+        threads[thread_id] = read_thread(slack, key)
+        item = pending_item(key, threads[thread_id])
+        if item:
+            return "item", item
+        return ("missing", None) if threads[thread_id] else ("warning", f"{key['note_ts']}: thread read empty twice")
+    except RuntimeError as error:
+        text = f"{key['channel']} {key['note_ts']}: {error}"
+        if str(error).endswith(GONE_ERRORS):
+            return "missing", None
+        return ("error", text) if str(error).endswith("not_in_channel") else ("warning", text)
+
+
 def cmd_pending(args) -> dict:
+    Path(args.out).write_text(json.dumps({"items": [], "missing": []}), encoding="utf-8")   # never leave a stale file
     db = Database(setting("SUPABASE_URL", args.supabase_url), setting("SUPABASE_KEY", args.supabase_key))
     slack = SlackReader(setting("SLACK_BOT_TOKEN", args.slack_token))
     try:
         keys = db.rpc("card_feedback_unproposed", p_token=propose_token(args.token), p_limit=args.limit) or []
     except RuntimeError as error:
         return {"pending": 0, "errors": f"unproposed: {error}"}
-    items, missing, warnings, threads = [], [], [], {}
+    found = {"item": [], "missing": [], "warning": [], "error": []}
+    threads = {}
     for key in keys:
-        thread_id = (key["channel"], key["card_ts"])
-        try:
-            if thread_id not in threads:
-                threads[thread_id] = slack.paged("conversations.replies", "messages", channel=key["channel"],
-                                                 ts=key["card_ts"], include_all_metadata="true", limit=200)
-        except RuntimeError as error:   # stays in the queue, tried again next run
-            warnings.append(f"{key['channel']} {key['note_ts']}: {error}")
-            continue
-        item = pending_item(key, threads[thread_id])
-        if item:
-            items.append(item)
-        else:
-            missing.append({"channel": key["channel"], "note_ts": key["note_ts"]})
-    Path(args.out).write_text(json.dumps({"items": items, "missing": missing}, ensure_ascii=False, indent=1),
-                              encoding="utf-8")
-    return {"pending": len(items), "missing": len(missing), "out": args.out, "warnings": "; ".join(warnings),
-            "errors": ""}
+        kind, value = judge_key(slack, key, threads)
+        found[kind].append(value if kind != "missing" else {"channel": key["channel"], "note_ts": key["note_ts"]})
+    Path(args.out).write_text(json.dumps({"items": found["item"], "missing": found["missing"]}, ensure_ascii=False,
+                                         indent=1), encoding="utf-8")
+    return {"pending": len(found["item"]), "missing": len(found["missing"]), "out": args.out,
+            "warnings": "; ".join(found["warning"]), "errors": "; ".join(found["error"])}
 
 
 def cmd_save(args) -> dict:
     db = Database(setting("SUPABASE_URL", args.supabase_url), setting("SUPABASE_KEY", args.supabase_key))
+    token = propose_token(args.token)
     try:
         pending = json.loads(Path(args.pending).read_text(encoding="utf-8"))
         items, missing = pending["items"], pending["missing"]
@@ -181,19 +204,24 @@ def cmd_save(args) -> dict:
     for row in good:
         row["ai_reply"] = replies[(row["channel"], row["note_ts"])]
     rows = good + missing_rows(missing)
-    saved, save_failed = 0, False
-    if rows:
-        try:
-            saved = db.rpc("card_feedback_propose", p_token=propose_token(args.token), p_rows=rows) or 0
-        except RuntimeError as error:
-            problems.append(f"save: {error}")
-            save_failed = True
+    saved = 0
+    try:
+        if rows:
+            saved = db.rpc("card_feedback_propose", p_token=token, p_rows=rows) or 0
+        # read back: every row we sent must now have a proposal (new or from an earlier save)
+        still_open = {(k["channel"], k["note_ts"]) for k in db.rpc("card_feedback_unproposed", p_token=token,
+                                                                    p_limit=100) or []}
+        unstored = sum((row["channel"], row["note_ts"]) in still_open for row in rows)
+    except RuntimeError as error:
+        problems.append(f"save: {error}")
+        unstored = len(rows)
+    if unstored:
+        problems.append(f"{unstored} rows still have no proposal after save")
     not_answered = len(set(replies) - {(row["channel"], row["note_ts"]) for row in good})
     if not_answered:
         problems.append(f"{not_answered} pending notes got no valid proposal")
     return {"pending": len(items), "missing_closed": len(missing), "proposals_ok": len(good), "saved": saved,
-            "already_stored": 0 if save_failed else len(rows) - saved, "not_answered": not_answered,
-            "errors": "; ".join(problems)}
+            "not_answered": not_answered, "errors": "; ".join(problems)}
 
 
 def main() -> None:

@@ -92,3 +92,78 @@ def test_unsent_draft_counts_as_the_ai_reply():
 
 def test_check_rejects_a_non_list():
     assert pp.check_proposals({"a": 1}, set())[1] == ["proposals file must hold a JSON list"]
+
+
+# ---------- command paths with fake Slack and database ----------
+
+class FakeSlack:
+    def __init__(self, *answers):
+        self.answers = list(answers)   # each: a thread list, or an exception to raise
+
+    def paged(self, *_args, **_kwargs):
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+KEY2 = {**KEY, "client": "the-studio"}
+
+
+def test_judge_key_closes_a_note_only_after_two_reads_of_a_real_thread():
+    assert pp.judge_key(FakeSlack([CARD, AI], [CARD, AI]), KEY2, {}, pause_s=0) == ("missing", None)
+    kind, item = pp.judge_key(FakeSlack([CARD, AI], [CARD, AI, NOTE]), KEY2, {}, pause_s=0)
+    assert kind == "item" and item["note"] == NOTE["text"]
+
+
+def test_judge_key_keeps_the_note_when_slack_reads_empty():
+    assert pp.judge_key(FakeSlack([], []), KEY2, {}, pause_s=0)[0] == "warning"
+
+
+def test_judge_key_closes_a_deleted_thread_and_flags_a_lost_channel():
+    gone = pp.judge_key(FakeSlack(RuntimeError("conversations.replies: thread_not_found")), KEY2, {}, pause_s=0)
+    lost = pp.judge_key(FakeSlack(RuntimeError("conversations.replies: not_in_channel")), KEY2, {}, pause_s=0)
+    slow = pp.judge_key(FakeSlack(RuntimeError("conversations.replies HTTP 500")), KEY2, {}, pause_s=0)
+    assert gone == ("missing", None) and lost[0] == "error" and slow[0] == "warning"
+
+
+class FakeDb:
+    def __init__(self, open_after_save):
+        self.open_after_save, self.sent = open_after_save, None
+
+    def rpc(self, function, **arguments):
+        if function == "card_feedback_propose":
+            self.sent = arguments["p_rows"]
+            return len(self.sent)
+        return self.open_after_save
+
+
+def run_save(tmp_path, monkeypatch, pending, proposals, open_after_save=()):
+    db = FakeDb(list(open_after_save))
+    monkeypatch.setattr(pp, "Database", lambda *_: db)
+    monkeypatch.setattr(pp, "setting", lambda name, given="": "x")
+    (tmp_path / "pending.json").write_text(pp.json.dumps(pending))
+    (tmp_path / "proposals.json").write_text(pp.json.dumps(proposals))
+    args = pp.argparse.Namespace(supabase_url="", supabase_key="", token="t" * 40,
+                                 file=str(tmp_path / "proposals.json"), pending=str(tmp_path / "pending.json"))
+    return pp.cmd_save(args), db
+
+
+def test_save_closes_missing_notes_without_a_proposals_file(tmp_path, monkeypatch):
+    summary, db = run_save(tmp_path, monkeypatch, {"items": [], "missing": [{"channel": "C1", "note_ts": "1.2"}]}, "x")
+    assert summary["errors"] == "" and db.sent[0]["feedback_why"] == pp.MISSING_WHY
+
+
+def test_save_takes_the_ai_reply_from_pending_and_fails_on_unanswered(tmp_path, monkeypatch):
+    item = {"channel": "C0B352QMU4R", "note_ts": "100.5", "ai_reply": "real reply"}
+    other = {"channel": "C0B352QMU4R", "note_ts": "100.6", "ai_reply": ""}
+    summary, db = run_save(tmp_path, monkeypatch, {"items": [item, other], "missing": []},
+                           [good_row(ai_reply="made up")])
+    assert db.sent[0]["ai_reply"] == "real reply" and "1 pending notes got no valid proposal" in summary["errors"]
+
+
+def test_save_fails_when_the_read_back_still_shows_the_note_open(tmp_path, monkeypatch):
+    item = {"channel": "C0B352QMU4R", "note_ts": "100.5", "ai_reply": ""}
+    summary, _ = run_save(tmp_path, monkeypatch, {"items": [item], "missing": []}, [good_row()],
+                          open_after_save=[{"channel": "C0B352QMU4R", "note_ts": "100.5"}])
+    assert "1 rows still have no proposal after save" in summary["errors"]
