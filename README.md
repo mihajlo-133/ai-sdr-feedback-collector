@@ -20,6 +20,19 @@ python3 collect_feedback.py --channels C0123,C0456 --slack-token 'xoxb-...' \
 
 `--dry-run` reads Slack and writes nothing. Tests: `python3 -m pytest -q`.
 
+## Proposal step (propose only)
+
+After collecting, the routine turns each new note into ONE change proposal a person can accept or reject:
+is it feedback on what the AI did (and why), the general change, where in the system it would go
+(`where_map.md`: file and section names only), and a confidence. Stored in `feedback_proposals` (`sql/004`)
+with status `proposed`. **Nothing is applied automatically.**
+
+```bash
+python3 propose.py pending --out pending.json ...   # notes without a proposal + their card and AI reply
+# the routine's model writes proposals.json, following where_map.md
+python3 propose.py save --file proposals.json --pending pending.json ...
+```
+
 ## Schedule
 
 Runs daily as a Claude cloud scheduled task. The task prompt holds the channel list and the keys.
